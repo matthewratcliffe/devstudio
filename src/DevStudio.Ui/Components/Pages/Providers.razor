@@ -263,7 +263,7 @@
 
 @if (_session is not null)
 {
-    <div class="terminal">
+    <div class="terminal" id="login-terminal">
         <div class="terminal-bar">
             <span class="dot"></span><span class="dot"></span><span class="dot"></span>
             <span class="title">@_sessionCommand</span>
@@ -405,6 +405,9 @@
     private readonly Dictionary<string, LoginMethod> _methods = [];
     private LoginMethod _terminalMethod = LoginMethod.Browser;
 
+    /// <summary>Set when a terminal opens, so the next render brings it into view.</summary>
+    private bool _scrollToTerminal;
+
     private AiProvider? _newAccountProvider;
     private string? _newAccountCliId;
     private string _newAccountName = string.Empty;
@@ -440,10 +443,18 @@
         Layout.Notify("Image settings saved.", "ok");
     }
 
-    protected override void OnAfterRender(bool firstRender)
+    protected override async Task OnAfterRenderAsync(bool firstRender)
     {
         if (firstRender)
             Layout.SetHeader("Logins", "One account per login — pick which one each project uses");
+
+        // The terminal renders at the foot of a long page, well below the Log in button that opened
+        // it, so without this the click looks like it did nothing.
+        if (_scrollToTerminal && _session is not null)
+        {
+            _scrollToTerminal = false;
+            await Js.InvokeVoidAsync("aiShop.scrollIntoView", "#login-terminal");
+        }
     }
 
     private async Task RefreshAsync()
@@ -646,6 +657,7 @@
         _secret = string.Empty;
         _sessionCommand = $"{fileName} {string.Join(' ', arguments)}".Trim();
         _session.Updated += OnTerminalUpdated;
+        _scrollToTerminal = true;
     }
 
     private async Task SendAsync()
