@@ -31,13 +31,23 @@ internal sealed class MainForm : Form
 
     private bool _quitting;
     private bool _reloading;
+    private int _loadRetries;
 
     /// <summary>What the page posts when the user presses Ctrl+Shift+R inside it.</summary>
     private const string HardReloadMessage = "devstudio:hard-reload";
 
+    /// <summary>About half a minute of retries before the window gives up and says why.</summary>
+    private const int MaxLoadRetries = 15;
+    private static readonly TimeSpan LoadRetryDelay = TimeSpan.FromSeconds(2);
+
     public MainForm(ServerProcess server)
     {
         _server = server;
+
+        // WebView2 paints white until the page draws its first frame, and a page that never draws -
+        // a load that failed, a renderer that died - leaves the window a blank white sheet. The
+        // app's own background makes the wait look like the app.
+        _view.DefaultBackgroundColor = Color.FromArgb(11, 13, 20);
 
         Text = "devStudio";
         MinimumSize = new Size(900, 600);
@@ -147,6 +157,9 @@ internal sealed class MainForm : Form
                     await HardReloadAsync();
             };
 
+            _view.CoreWebView2.NavigationCompleted += OnNavigationCompleted;
+            _view.CoreWebView2.ProcessFailed += OnProcessFailed;
+
             // A versioned profile is already empty on its first launch, so this catches what
             // versioning cannot: a development build, which keeps its version and its directory
             // across every rebuild.
@@ -172,9 +185,88 @@ internal sealed class MainForm : Form
             return;
         }
 
+        // The view is revealed by OnNavigationCompleted once the page has actually loaded, so a
+        // failed first load leaves the status line up instead of an empty view.
+        _status.Text = "Loading devStudio…";
         _view.CoreWebView2.Navigate(_server.Url);
-        _status.Visible = false;
-        _view.Visible = true;
+    }
+
+    /// <summary>
+    /// Shows the page once it loads, and retries a load that could not reach the server. The server
+    /// answering its health check does not mean the first page load gets through, and WebView2
+    /// does not retry on its own: the window would stay on an error page until someone thought to
+    /// press Ctrl+Shift+R.
+    /// </summary>
+    private async void OnNavigationCompleted(object? sender, CoreWebView2NavigationCompletedEventArgs args)
+    {
+        if (args.IsSuccess)
+        {
+            _loadRetries = 0;
+            _status.Visible = false;
+            _view.Visible = true;
+            return;
+        }
+
+        // Only failures to reach the server are worth retrying. A 404 for a missing file is the
+        // page's to show, and a cancelled load is a newer navigation taking over.
+        if (!IsConnectionFailure(args.WebErrorStatus) || _server.HasExited)
+            return;
+
+        UpdateLog.Instance.Write($"The page could not reach the server ({args.WebErrorStatus}); retrying.");
+
+        if (++_loadRetries > MaxLoadRetries)
+        {
+            Fail(
+                "devStudio is running but the window could not load it." + Environment.NewLine + Environment.NewLine +
+                _server.Tail());
+
+            return;
+        }
+
+        _view.Visible = false;
+        _status.Visible = true;
+        _status.Text = "Reconnecting to devStudio…";
+
+        await Task.Delay(LoadRetryDelay);
+
+        // The watchdog owns the dead-server case and has already said so.
+        if (!_server.HasExited && _view.CoreWebView2 is not null)
+            _view.CoreWebView2.Navigate(_server.Url);
+    }
+
+    private static bool IsConnectionFailure(CoreWebView2WebErrorStatus status) => status
+        is CoreWebView2WebErrorStatus.CannotConnect
+        or CoreWebView2WebErrorStatus.ConnectionAborted
+        or CoreWebView2WebErrorStatus.ConnectionReset
+        or CoreWebView2WebErrorStatus.Disconnected
+        or CoreWebView2WebErrorStatus.ServerUnreachable
+        or CoreWebView2WebErrorStatus.Timeout
+        or CoreWebView2WebErrorStatus.ErrorHttpInvalidServerResponse;
+
+    /// <summary>
+    /// A renderer that exits or hangs leaves the last frame, or nothing, on screen and never
+    /// recovers by itself. Reloading costs nothing: the agents are in the server process, and the
+    /// page reconnects to them.
+    /// </summary>
+    private void OnProcessFailed(object? sender, CoreWebView2ProcessFailedEventArgs args)
+    {
+        UpdateLog.Instance.Write($"The web view's {args.ProcessFailedKind} ({args.Reason}, exit {args.ExitCode}).");
+
+        switch (args.ProcessFailedKind)
+        {
+            case CoreWebView2ProcessFailedKind.RenderProcessExited:
+            case CoreWebView2ProcessFailedKind.RenderProcessUnresponsive:
+                // Not from inside the event: the failing process is still being torn down.
+                BeginInvoke(() => _view.CoreWebView2?.Reload());
+                break;
+
+            case CoreWebView2ProcessFailedKind.BrowserProcessExited:
+                // Every view on this environment is gone with it, and none of them can be reloaded.
+                Fail(
+                    "The window's web view stopped. Quit devStudio from the tray icon and start it " +
+                    "again; the agents keep running until you do.");
+                break;
+        }
     }
 
     /// <summary>
